@@ -4,6 +4,9 @@ import * as fs from 'fs/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import openaiService from './services/openai';
+import secureStorage from './services/secureStorage';
+import ValidationService from './services/validation';
+import errorHandler from './services/errorHandler';
 
 const execFileAsync = promisify(execFile);
 
@@ -13,8 +16,7 @@ interface Screenshot {
   path: string;
 }
 
-const CONFIG_FILE = path.join(app.getPath('userData'), 'config.json');
-console.log(CONFIG_FILE);
+// Note: CONFIG_FILE deprecated - using secureStorage instead for sensitive data
 
 interface Config {
   apiKey: string;
@@ -39,26 +41,34 @@ async function ensureScreenshotDir() {
 
 async function loadConfig(): Promise<Config | null> {
   try {
-    // First try loading from environment variables
+    // First try loading from environment variables (for CI/CD or development)
     const envApiKey = process.env.OPENAI_API_KEY;
     const envLanguage = process.env.APP_LANGUAGE;
 
     if (envApiKey && envLanguage) {
-      const envConfig = {
-        apiKey: envApiKey,
-        language: envLanguage
-      };
-      openaiService.updateConfig(envConfig);
-      return envConfig;
+      // Validate before using
+      const apiKeyValidation = ValidationService.validateApiKey(envApiKey);
+      const languageValidation = ValidationService.validateLanguage(envLanguage);
+      
+      if (!apiKeyValidation.valid || !languageValidation.valid) {
+        console.warn('Invalid environment variables');
+      } else {
+        const envConfig = {
+          apiKey: envApiKey,
+          language: envLanguage
+        };
+        openaiService.updateConfig(envConfig);
+        return envConfig;
+      }
     }
 
-    // If env vars not found, try loading from config file
-    const data = await fs.readFile(CONFIG_FILE, 'utf-8');
-    const loadedConfig = JSON.parse(data);
-    if (loadedConfig && loadedConfig.apiKey && loadedConfig.language) {
-      openaiService.updateConfig(loadedConfig);
-      return loadedConfig;
+    // Load from secure storage
+    const storedConfig = await secureStorage.getConfig();
+    if (storedConfig) {
+      openaiService.updateConfig(storedConfig);
+      return storedConfig;
     }
+
     return null;
   } catch (error) {
     console.error('Error loading config:', error);
@@ -68,11 +78,21 @@ async function loadConfig(): Promise<Config | null> {
 
 async function saveConfig(newConfig: Config): Promise<void> {
   try {
-    if (!newConfig.apiKey || !newConfig.language) {
-      throw new Error('Invalid configuration');
+    // Validate config before saving
+    const apiKeyValidation = ValidationService.validateApiKey(newConfig.apiKey);
+    const languageValidation = ValidationService.validateLanguage(newConfig.language);
+
+    if (!apiKeyValidation.valid) {
+      throw new Error(apiKeyValidation.error || 'Invalid API key');
     }
-    await fs.writeFile(CONFIG_FILE, JSON.stringify(newConfig, null, 2));
+    if (!languageValidation.valid) {
+      throw new Error(languageValidation.error || 'Invalid language');
+    }
+
+    // Save to secure storage
+    await secureStorage.saveConfig(newConfig);
     config = newConfig;
+    
     // Update OpenAI service with new config
     openaiService.updateConfig(newConfig);
   } catch (error) {
@@ -91,23 +111,30 @@ function createWindow() {
     hasShadow: false,    
     alwaysOnTop: true,     
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: true,
-      preload: path.join(__dirname, 'preload.js')
+      nodeIntegration: false,           // ✅ Security: Disable Node integration
+      contextIsolation: true,           // ✅ Security: Enable context isolation
+      sandbox: true,                    // ✅ Security: Enable sandbox
+      preload: path.join(__dirname, 'preload.js'),
+      devTools: false                   // ✅ Security: Prevent DevTools in production
     }
   });
 
-  // Open DevTools by default in development
-  if (process.env.NODE_ENV === 'development') {
-    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  // Only open DevTools in true development mode (check NODE_ENV and allow override)
+  const isDevelopment = process.env.NODE_ENV === 'development' || process.env.ELECTRON_IS_DEV === 'true';
+  
+  if (isDevelopment) {
+    // Only open if explicitly enabled
+    if (process.env.OPEN_DEVTOOLS === 'true') {
+      mainWindow.webContents.openDevTools({ mode: 'detach' });
+    }
+    
+    // Register DevTools shortcut only in development
+    globalShortcut.register('CommandOrControl+Shift+I', () => {
+      if (mainWindow) {
+        mainWindow.webContents.toggleDevTools();
+      }
+    });
   }
-
-  // Register DevTools shortcut
-  globalShortcut.register('CommandOrControl+Shift+I', () => {
-    if (mainWindow) {
-      mainWindow.webContents.toggleDevTools();
-    }
-  });
 
   // Enable content protection to prevent screen capture
   mainWindow.setContentProtection(true);
@@ -179,7 +206,12 @@ async function captureScreenshot(): Promise<Buffer> {
 }
 
 async function handleTakeScreenshot() {
-  if (screenshotQueue.length >= MAX_SCREENSHOTS) return;
+  if (screenshotQueue.length >= MAX_SCREENSHOTS) {
+    mainWindow?.webContents.send('screenshot-taken', {
+      error: `Maximum screenshots (${MAX_SCREENSHOTS}) reached. Process or reset queue first.`
+    });
+    return;
+  }
 
   try {
     // Hide window before taking screenshot
@@ -199,8 +231,11 @@ async function handleTakeScreenshot() {
     mainWindow?.show();
     mainWindow?.webContents.send('screenshot-taken', screenshot);
   } catch (error) {
-    console.error('Error taking screenshot:', error);
+    const appError = errorHandler.handle(error, 'handleTakeScreenshot');
     mainWindow?.show();
+    mainWindow?.webContents.send('screenshot-taken', {
+      error: appError.userMessage
+    });
   }
 }
 
@@ -215,23 +250,17 @@ async function handleProcessScreenshots() {
     // Check if processing was cancelled
     if (!isProcessing) return;
     mainWindow?.webContents.send('processing-complete', JSON.stringify(result));
-  } catch (error: any) {
-    console.error('Error processing screenshots:', error);
+  } catch (error) {
     // Check if processing was cancelled
     if (!isProcessing) return;
     
-    // Extract the most relevant error message
-    let errorMessage = 'Error processing screenshots';
-    if (error?.error?.message) {
-      errorMessage = error.error.message;
-    } else if (error?.message) {
-      errorMessage = error.message;
-    }
+    // Use error handler for safe error management
+    const appError = errorHandler.handle(error, 'handleProcessScreenshots');
     
     mainWindow?.webContents.send('processing-complete', JSON.stringify({
-      error: errorMessage,
+      error: appError.userMessage,
       approach: 'Error occurred while processing',
-      code: 'Error: ' + errorMessage,
+      code: 'Error: ' + appError.userMessage,
       timeComplexity: 'N/A',
       spaceComplexity: 'N/A'
     }));

@@ -35,9 +35,12 @@
   },
   "dependencies": {
     "dotenv": "^16.4.7",
+    "electron-store": "^8.1.0",
+    "keytar": "^7.9.0",
     "openai": "^4.87.3",
     "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "react-dom": "^18.2.0",
+    "zod": "^3.22.0"
   },
   "build": {
     "appId": "com.crackcoder.app",

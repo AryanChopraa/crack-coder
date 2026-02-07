@@ -1,2 +1,9 @@
 node_modules
 .env
+.env.example
+.DS_Store
+.vscode
+dist
+build
+.idea
+*.log
